@@ -5,6 +5,10 @@
 local PIPE_NAME = "CE_MCP_Bridge_v99"
 local VERSION = "12.0.0"
 
+-- Set true to log every pipe connect/disconnect (one-shot clients such as tools/ce.py reconnect per call,
+-- which floods the Lua Engine output).
+local LOG_CONNECTIONS = false
+
 -- Global State
 local serverState = {
     running = false,
@@ -6007,7 +6011,7 @@ local function PipeWorker(thread)
         end)
         
         if pipe.Connected and not thread.Terminated then
-            log("Client Connected")
+            if LOG_CONNECTIONS then log("Client Connected") end
             serverState.connected = true
             
             while not thread.Terminated and pipe.Connected do
@@ -6054,7 +6058,7 @@ local function PipeWorker(thread)
             end
             
             serverState.connected = false
-            log("Client Disconnected")
+            if LOG_CONNECTIONS then log("Client Disconnected") end
         else
             -- Debug: acceptConnection returned but pipe not valid
             -- This usually happens on termination or weird state
