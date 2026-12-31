@@ -579,7 +579,7 @@ def checksum_memory(address: str, size: int) -> str:
 
 @mcp.tool()
 def scan_all(value: str = None, type: str = "dword", protection: str = "+W-C",
-             scan_option: str = "exact", value2: str = None) -> str:
+             scan_option: str = "exact", value2: str = None, aligned: bool = True) -> str:
     """Unified Memory Scanner (first scan).
 
     Args:
@@ -589,10 +589,12 @@ def scan_all(value: str = None, type: str = "dword", protection: str = "+W-C",
         scan_option: exact, unknown, between, bigger, smaller.
         value2: Upper bound for 'between'.
             Alternatively pass both bounds in value as "min,max" (e.g. "0,1").
+        aligned: Only scan naturally aligned addresses (word 2, dword/float 4,
+            qword/double 8). Pass False to scan every byte. byte/string are never aligned.
     """
     return format_result(ce_client.send_command("scan_all", {
         "value": value, "type": type, "protection": protection,
-        "scan_option": scan_option, "value2": value2
+        "scan_option": scan_option, "value2": value2, "aligned": aligned
     }))
 
 @mcp.tool()
@@ -736,7 +738,11 @@ def dissect_structure(address: str, size: int = 256) -> str:
 
 @mcp.tool()
 def set_breakpoint(address: str, id: str = None, capture_registers: bool = True, capture_stack: bool = False, stack_depth: int = 16) -> str:
-    """Set a hardware execution breakpoint. Non-breaking/Logging only."""
+    """Set a hardware execution breakpoint. Non-breaking/Logging only.
+
+    To find a function's caller, use capture_stack=True: the first stack entries hold the
+    return address. Prefer this (or set_data_breakpoint) over registering your own
+    debug_setBreakpoint callback through evaluate_lua, which can hang the target."""
     return format_result(ce_client.send_command("set_breakpoint", {
         "address": address, 
         "id": id,
@@ -747,7 +753,9 @@ def set_breakpoint(address: str, id: str = None, capture_registers: bool = True,
 
 @mcp.tool()
 def set_data_breakpoint(address: str, id: str = None, access_type: str = "w", size: int = 4) -> str:
-    """Set a hardware data breakpoint (watchpoint). Types: 'r' (read), 'w' (write), 'rw' (access)."""
+    """Set a hardware data breakpoint (watchpoint). Types: 'r' (read), 'w' (write), 'rw' (access).
+
+    size: bytes watched (1, 2, 4 or 8). Each hit's 'value' is read at that width."""
     return format_result(ce_client.send_command("set_data_breakpoint", {
         "address": address, 
         "id": id,
@@ -952,7 +960,17 @@ def get_physical_address_cr3(cr3: str, virtual_address: str) -> str:
 
 @mcp.tool()
 def evaluate_lua(code: str) -> str:
-    """Execute arbitrary Lua code in Cheat Engine."""
+    """Execute arbitrary Lua code in Cheat Engine.
+
+    Returns {success, result, results, result_count, output}:
+      result  - first return value as a string (tables as JSON text)
+      results - every return value, tables included (cycles/functions made JSON-safe)
+      output  - anything the code print()ed during the call
+    On error: {success: false, error, traceback, output}.
+
+    The code runs on CE's main thread. A sleep() or long loop blocks CE's GUI and its
+    table timers until it returns, so wait between calls instead of inside one.
+    Timers (createTimer) created here are on the main thread and do fire."""
     return format_result(ce_client.send_command("evaluate_lua", {"code": code}))
 
 @mcp.tool()
@@ -1647,14 +1665,15 @@ def create_persistent_scan(name: str) -> str:
     return format_result(ce_client.send_command("create_persistent_scan", {"name": name}))
 
 @mcp.tool()
-def persistent_scan_first_scan(name: str, value: str = None, type: str = "dword", scan_option: str = "exact", value2: str = None) -> str:
+def persistent_scan_first_scan(name: str, value: str = None, type: str = "dword", scan_option: str = "exact", value2: str = None, aligned: bool = True) -> str:
     """Run the first scan on a named persistent scan session.
     Types: byte, word, dword, qword, float, double, string.
     Scan options: exact, unknown, between, bigger, smaller.
     'between' needs two bounds: pass value2, or put both in value as "min,max" (e.g. value="0,1").
     'unknown' takes no value.
+    aligned: only naturally aligned addresses (see scan_all); False scans every byte.
     Returns {success, scan_name, count}."""
-    params = {"name": name, "type": type, "scan_option": scan_option}
+    params = {"name": name, "type": type, "scan_option": scan_option, "aligned": aligned}
     if value is not None:
         params["value"] = value
     if value2 is not None:

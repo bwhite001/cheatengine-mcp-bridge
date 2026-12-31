@@ -495,6 +495,7 @@
 - `protection` (str, default=`"+W-C"`): Memory protection filter. `+W-C` = writable, not copy-on-write.
 - `scan_option` (str, default=`"exact"`): One of `"exact"`, `"unknown"`, `"between"`, `"bigger"`, `"smaller"`.
 - `value2` (str, optional): Upper bound for `"between"`. See **Between scans** below.
+- `aligned` (bool, default=`true`): Scan only naturally aligned addresses — `word` 2, `dword`/`float` 4, `qword`/`double` 8 (`byte`/`string` are never aligned). `false` scans every byte, which also finds values straddling two fields.
 
 **Between scans:** CE's `firstScan`/`nextScan` take two inputs, and `between`
 needs both. Pass the bounds either as `value="0"` + `value2="1"`, or packed into
@@ -890,7 +891,7 @@ rejected with `INVALID_PARAMS` rather than silently scanning for nothing.
 - `address` (str, required): Data address to monitor.
 - `id` (str, default=address): Unique identifier.
 - `access_type` (str, default=`"w"`): `"r"` (read), `"w"` (write), `"rw"` (both).
-- `size` (int, default=4): Bytes to monitor (1, 2, or 4).
+- `size` (int, default=4): Bytes to monitor (1, 2, 4 or 8). Each hit's `value` is read at this width.
 
 **Returns:** JSON with:
 - `success` (bool)
@@ -1071,19 +1072,25 @@ rejected with `INVALID_PARAMS` rather than silently scanning for nothing.
 
 **Returns:** JSON with:
 - `success` (bool)
-- `result` (str): Return value as string.
+- `result` (str): First return value as a string. A table is returned as JSON text.
+- `results` (array): Every return value. Tables come back as JSON (cycles become `"<cycle>"`, functions/userdata their `tostring`, depth capped at 8).
+- `result_count` (int): Number of values returned.
+- `output` (str, optional): Everything the code `print()`ed during the call, one line per call.
+- On error: `success: false`, `error` (message), `traceback` (str), and `output` if anything was printed first.
 
 **Example request:**
 ```json
-{"method": "evaluate_lua", "params": {"code": "return 1 + 1"}}
+{"method": "evaluate_lua", "params": {"code": "print('hi') return 1 + 1, {a = 1}"}}
 ```
 
 **Example response:**
 ```json
-{"success": true, "result": "2"}
+{"success": true, "result": "2", "results": [2, {"a": 1}], "result_count": 2, "output": "hi"}
 ```
 
-> **Caution**: Use responsibly. Avoid infinite loops or memory-intensive operations.
+> **Main thread:** the code runs on CE's main thread. A `sleep()` or long loop freezes CE's GUI and stops table timers until it returns, so wait between calls rather than inside one. Timers created with `createTimer` here run on the main thread and do fire.
+>
+> **Breakpoints:** prefer `set_breakpoint` (with `capture_stack=true` to see the caller) and `set_data_breakpoint` over registering your own `debug_setBreakpoint` callback here. A callback that errors or never continues can leave the target hung.
 
 ---
 
@@ -2213,6 +2220,7 @@ rejected with `INVALID_PARAMS` rather than silently scanning for nothing.
 - `type` (str, default=`"dword"`): Value type — `"byte"`, `"word"`, `"dword"`, `"qword"`, `"float"`, `"double"`, `"string"`.
 - `scan_option` (str, default=`"exact"`): One of `"exact"`, `"unknown"`, `"between"`, `"bigger"`, `"smaller"`.
 - `value2` (str, optional): Upper bound for `"between"` (see **Between scans** under `scan_all`).
+- `aligned` (bool, default=`true`): Same as `scan_all`.
 
 **Returns:** JSON with:
 - `success` (bool)

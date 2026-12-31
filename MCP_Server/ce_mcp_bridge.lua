@@ -2,6 +2,12 @@
 -- CHEATENGINE MCP BRIDGE v12.0.0
 -- ============================================================================
 
+-- Re-executing this script creates a fresh chunk whose `serverState` local knows nothing about the
+-- worker started by the previous run, so its StopMCPBridge would leave that worker listening on
+-- the pipe (two bridges answering in turn). Stop the previous run with ITS StopMCPBridge, which
+-- is still the global one at this point.
+if type(StopMCPBridge) == "function" then pcall(StopMCPBridge) end
+
 local PIPE_NAME = "CE_MCP_Bridge_v99"
 local VERSION = "12.0.0"
 
@@ -44,6 +50,24 @@ end
 
 local function log(msg)
     print("[MCP v" .. VERSION .. "] " .. msg)
+end
+
+-- Read an unsigned value of the given byte width (1, 2, 4 or 8; anything else reads 4).
+local function readSized(addr, size)
+    if size == 1 then return readByte(addr)
+    elseif size == 2 then return readSmallInteger(addr)
+    elseif size == 8 then return readQword(addr)
+    end
+    return readInteger(addr)
+end
+
+-- Natural scan alignment per value type. Scanning every byte for a 4/8-byte value mostly
+-- finds junk that straddles two real fields, and is slower. aligned=false restores it.
+local SCAN_ALIGNMENT = { word = 2, dword = 4, float = 4, qword = 8, double = 8 }
+local function scanAlignment(vtype, aligned)
+    local n = SCAN_ALIGNMENT[vtype]
+    if aligned == false or not n then return fsmNotAligned, "1" end
+    return fsmAligned, tostring(n)
 end
 
 -- Universal 32/64-bit architecture helper
@@ -957,7 +981,8 @@ function cmd_scan_all(params)
     -- Use specific protection flags if provided (defaults to +W-C from Python)
     -- CRITICAL: Limit scan to User Mode space (0x7FFFFFFFFFFFFFFF) to prevent BSODs in Kernel/Guard regions
     local protect = params.protection or "+W-C"
-    ms.firstScan(scanOpt, varType, rtRounded, input1, input2, 0, 0x7FFFFFFFFFFFFFFF, protect, fsmNotAligned, "1", false, false, false, false)
+    local alignType, alignParam = scanAlignment(vtype, params.aligned)
+    ms.firstScan(scanOpt, varType, rtRounded, input1, input2, 0, 0x7FFFFFFFFFFFFFFF, protect, alignType, alignParam, false, false, false, false)
     ms.waitTillDone()
 
     local fl = createFoundList(ms)
@@ -1558,7 +1583,7 @@ function cmd_set_data_breakpoint(params)
             address = toHex(addr),
             timestamp = os.time(),
             breakpoint_type = "hardware_data",
-            value = arch.is64bit and readQword(addr) or readInteger(addr),
+            value = readSized(addr, size),
             registers = captureRegisters(),
             instruction = instPtr and disassemble(instPtr) or "???",
             arch = arch.is64bit and "x64" or "x86"
@@ -1644,17 +1669,65 @@ end
 -- COMMAND HANDLERS - LUA EVALUATION
 -- ============================================================================
 
+-- Copy a Lua value into something json.encode can always write: no cycles, bounded depth,
+-- functions/userdata as their tostring(), non-string keys stringified.
+local function toJsonSafe(v, depth, seen)
+    local t = type(v)
+    if t == "number" or t == "string" or t == "boolean" or t == "nil" then return v end
+    if t ~= "table" then return tostring(v) end
+    seen = seen or {}
+    if seen[v] then return "<cycle>" end
+    if (depth or 0) >= 8 then return "<max depth>" end
+    seen[v] = true
+    local out, n = {}, #v
+    if n > 0 then
+        for i = 1, n do out[i] = toJsonSafe(v[i], (depth or 0) + 1, seen) end
+    else
+        for k, x in pairs(v) do out[tostring(k)] = toJsonSafe(x, (depth or 0) + 1, seen) end
+    end
+    seen[v] = nil
+    return out
+end
+
+-- Runs on CE's main thread (the pipe worker synchronizes), so a sleep() or long loop here
+-- freezes CE's GUI and its timers until it returns.
+-- Returns: result (first value; tables as JSON text), results (all values, JSON-safe),
+-- output (anything print()ed during the call), traceback (on runtime error).
 function cmd_evaluate_lua(params)
     local code = params.code
     if not code then return { success = false, error = "No code provided" } end
-    
-    local fn, err = load(code, "mcp_evaluate_lua", "t")
+
+    local fn, err = load(code, "mcp_evaluate_lua", "t", _ENV)
     if not fn then return { success = false, error = "Compile error: " .. tostring(err) } end
-    
-    local ok, result = pcall(fn)
-    if not ok then return { success = false, error = "Runtime error: " .. tostring(result) } end
-    
-    return { success = true, result = tostring(result) }
+
+    local lines = {}
+    local realPrint = print
+    _ENV.print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        lines[#lines + 1] = table.concat(parts, "\t")
+    end
+    local packed = table.pack(xpcall(fn, debug.traceback))
+    _ENV.print = realPrint
+    local output = #lines > 0 and table.concat(lines, "\n") or nil
+
+    if not packed[1] then
+        local trace = tostring(packed[2])
+        local msg = trace:match("^(.-)\nstack traceback:") or trace
+        return { success = false, error = "Runtime error: " .. msg, traceback = trace, output = output }
+    end
+
+    local results = {}
+    for i = 2, packed.n do results[i - 1] = toJsonSafe(packed[i]) end
+    local first = results[1]
+    local resultText
+    if type(first) == "table" then
+        local ok, text = pcall(json.encode, first)
+        resultText = ok and text or tostring(packed[2])
+    else
+        resultText = tostring(first)
+    end
+    return { success = true, result = resultText, results = results, result_count = packed.n - 1, output = output }
 end
 
 -- >>> BEGIN UNIT-22 Threading Sync <<<
@@ -3903,9 +3976,10 @@ function cmd_persistent_scan_first_scan(params)
         return { success = false, error = inputErr, error_code = "INVALID_PARAMS" }
     end
 
+    local alignType, alignParam = scanAlignment(vtype, params.aligned)
     local fsOk, fsMsg = pcall(function()
         ms.firstScan(scanOpt, varType, rtRounded, input1, input2,
-                     0, 0x7FFFFFFFFFFFFFFF, "+W-C", fsmNotAligned, "1",
+                     0, 0x7FFFFFFFFFFFFFFF, "+W-C", alignType, alignParam,
                      false, false, false, false)
         ms.waitTillDone()
     end)
